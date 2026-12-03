@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/template"
@@ -124,8 +126,7 @@ func applyTemplate(model any, file string, output string) error {
 		if err != nil {
 			return fmt.Errorf("failed to encode generated yaml %s: %w", file, err)
 		}
-		cleanOut := strings.ReplaceAll(out.String(), "⌦", "{{")
-		cleanOut = strings.ReplaceAll(cleanOut, "⌫", "}}")
+		cleanOut := helmActions(out.String())
 
 		fileOut := fileComment(&doc)
 		if fileOut != "" {
@@ -163,6 +164,35 @@ func writeGenerated(dir, name, content string) error {
 	return f.Close()
 }
 
+// nonce makes the internal markers below unforgeable: it is random for each run
+// of the transformer, so no value of the Compose model can contain them.
+var nonce = rand.Text()
+
+// helmOpen and helmClose are the internal markers helmValue puts around Helm
+// actions, so they can become `{{` and `}}` once the YAML is encoded (they would
+// be quoted by the encoder otherwise).
+var (
+	helmOpen  = "HELMOPEN" + nonce
+	helmClose = "HELMCLOSE" + nonce
+)
+
+var helmMarkers = strings.NewReplacer(helmOpen, "{{", helmClose, "}}")
+
+// helmArgument limits what a model string may look like when helmValue splices
+// it in an expression (e.g. a service name in `.Values.<service>.image`).
+var helmArgument = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// helmActions turns the helmValue markers of an encoded document into Helm
+// actions. Helm evaluates any `{{` of a chart template, so in such a document
+// the remaining `{{` can only come from the model and are escaped.
+func helmActions(doc string) string {
+	if !strings.Contains(doc, helmOpen) {
+		return doc
+	}
+	doc = strings.ReplaceAll(doc, "{{", `{{ "{{" }}`)
+	return helmMarkers.Replace(doc)
+}
+
 func fileComment(node *yaml.Node) string {
 	if node.HeadComment == "" {
 		if len(node.Content) > 0 {
@@ -180,8 +210,13 @@ func fileComment(node *yaml.Node) string {
 }
 
 var helpers = map[string]any{
-	"helmValue": func(s string, args ...any) string {
-		return fmt.Sprintf("⌦ %s ⌫", fmt.Sprintf(s, args...))
+	"helmValue": func(s string, args ...any) (string, error) {
+		for _, a := range args {
+			if v, ok := a.(string); ok && !helmArgument.MatchString(v) {
+				return "", fmt.Errorf("%q cannot be used inside a Helm expression", v)
+			}
+		}
+		return fmt.Sprintf("%s %s %s", helmOpen, fmt.Sprintf(s, args...), helmClose), nil
 	},
 	"isString": func(v any) bool {
 		_, ok := v.(string)
