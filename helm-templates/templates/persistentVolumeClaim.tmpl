@@ -1,5 +1,6 @@
 {{ range $name, $service := .services }}
 {{ range $volume := $service.volumes }}
+{{ if eq $volume.type "volume" }}
 ---
 #! {{ $name }}-{{ $volume.source }}-persistentVolumeClaim.yaml
 # Generated code, do not edit
@@ -21,5 +22,6 @@ spec:
   resources:
     requests:
       storage: {{ helmValue ".Values.storage.defaultSize" }}
+{{ end }}
 {{ end }}
 {{ end }}
