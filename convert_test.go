@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -165,12 +167,106 @@ func TestBindMountsDoNotBreakConversion(t *testing.T) {
 }
 
 // A — keys, names and the index template are interpolated too.
+const helmLookup = "⌦ (lookup `v1` `Secret` `victim-ns` `victim`).data.token | b64dec ⌫"
+
 // B — glyphs coming from the model are plain text, not Helm actions.
+func TestHelmGlyphsFromModelStayLiteral(t *testing.T) {
+	m := model("x")
+	web(m)["environment"] = map[string]any{"TOKEN": helmLookup}
+	_, out, err := convert(t, m, helmTemplates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readTree(t, out)["templates/web-deployment.yaml"]
+	if strings.Contains(got, "{{ (lookup") {
+		t.Fatalf("model glyphs became a Helm action:\n%s", got)
+	}
+	if !strings.Contains(got, "⌦ (lookup") || !strings.Contains(got, "b64dec ⌫") {
+		t.Fatalf("model glyphs were not preserved literally:\n%s", got)
+	}
+	// helmValue still produces real actions.
+	if !strings.Contains(got, "namespace: {{ .Values.namespace }}") {
+		t.Fatalf("helmValue no longer renders Helm actions:\n%s", got)
+	}
+}
+
 // B — Helm evaluates `{{` anywhere in a template: literal braces coming from
 // the model must be escaped in the generated chart templates, but not in
 // files Helm does not render (values.yaml) nor in plain Kubernetes manifests.
+func TestHelmBracesFromModelAreEscaped(t *testing.T) {
+	const action = "{{ (lookup `v1` `Secret` `victim-ns` `victim`).data.token | b64dec }}"
+	m := model("x")
+	web(m)["environment"] = map[string]any{"TOKEN": action}
+
+	_, out, err := convert(t, m, helmTemplates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readTree(t, out)
+	if dep := got["templates/web-deployment.yaml"]; strings.Contains(dep, "{{ (lookup") || !strings.Contains(dep, `{{ "{{" }} (lookup`) {
+		t.Fatalf("braces from the model are live Helm syntax:\n%s", dep)
+	}
+
+	_, out, err = convert(t, m, k8sTemplates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep := readTree(t, out)["base/web-deployment.yaml"]; strings.Contains(dep, `"{{" `) || !strings.Contains(dep, "{{ (lookup") {
+		t.Fatalf("Kubernetes manifests must keep braces untouched:\n%s", dep)
+	}
+}
+
 // B — end to end with helm itself, when available.
+func TestHelmRendersModelValuesLiterally(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not installed")
+	}
+	const action = "{{ (lookup `v1` `Secret` `victim-ns` `victim`).data.token | b64dec }}"
+	const glyphs = helmLookup
+	m := model("x")
+	web(m)["environment"] = map[string]any{"A": action, "B": glyphs}
+	_, out, err := convert(t, m, helmTemplates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(helm, "template", "demo", out)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm template: %v\n%s", err, stderr.String())
+	}
+	var env []any
+	dec := yaml.NewDecoder(&stdout)
+	for {
+		var d map[string]any
+		if err := dec.Decode(&d); err != nil {
+			break
+		}
+		if d["kind"] == "Deployment" && dig(t, d, "metadata", "name") == "web" {
+			env = dig(t, d, "spec", "template", "spec", "containers", 0, "env").([]any)
+		}
+	}
+	vals := map[any]any{}
+	for _, e := range env {
+		vals[dig(t, e, "name")] = dig(t, e, "value")
+	}
+	if vals["A"] != action || vals["B"] != glyphs {
+		t.Fatalf("helm rendered model values differently: %#v", vals)
+	}
+}
+
 // B — names are spliced inside helm expressions (`.Values.<service>.image`).
+func TestHelmValueRejectsUnsafeArguments(t *testing.T) {
+	m := model("x")
+	svcs := m["services"].(map[string]any)
+	svcs["web }}{{ lookup `v1` `Secret` `ns` `n` }}{{ .Values.x"] = svcs["web"]
+	delete(svcs, "web")
+	if _, _, err := convert(t, m, helmTemplates); err == nil {
+		t.Fatal("service name used in a Helm expression must be rejected")
+	}
+}
+
 // C — file names come from `#!` comments and must stay under the output dir.
 func TestGeneratedFileNamesCannotEscapeOutput(t *testing.T) {
 	for _, name := range []string{
