@@ -11,10 +11,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -103,6 +106,14 @@ func applyTemplate(model any, file string, output string) error {
 		return fmt.Errorf("cannot parse template %s: %w", file, err)
 	}
 
+	values := &yamlValues{}
+	for _, t := range tmpl.Templates() {
+		if t.Tree != nil {
+			escapeActions(t.Tree.Root)
+		}
+	}
+	tmpl.Funcs(template.FuncMap{escapeFunc: values.print})
+
 	buff := bytes.Buffer{}
 	err = tmpl.Execute(&buff, model)
 	if err != nil {
@@ -119,6 +130,8 @@ func applyTemplate(model any, file string, output string) error {
 		if err != nil {
 			return fmt.Errorf("failed to parse generated yaml %s: %w", file, err)
 		}
+
+		values.resolve(&doc)
 
 		out := bytes.Buffer{}
 		encoder := yaml.NewEncoder(&out)
@@ -191,6 +204,129 @@ func helmActions(doc string) string {
 	}
 	doc = strings.ReplaceAll(doc, "{{", `{{ "{{" }}`)
 	return helmMarkers.Replace(doc)
+}
+
+// escapeFunc is appended to every action of a template that prints a value, so
+// that nothing coming from the Compose model is ever written as raw YAML text
+// (see yamlValues). Actions ending with these functions already produce YAML
+// text on purpose and are hardened in their own right.
+const escapeFunc = "yamlValue"
+
+func escapeActions(n parse.Node) {
+	switch n := n.(type) {
+	case *parse.ListNode:
+		if n != nil {
+			for _, c := range n.Nodes {
+				escapeActions(c)
+			}
+		}
+	case *parse.IfNode:
+		escapeActions(n.List)
+		escapeActions(n.ElseList)
+	case *parse.RangeNode:
+		escapeActions(n.List)
+		escapeActions(n.ElseList)
+	case *parse.WithNode:
+		escapeActions(n.List)
+		escapeActions(n.ElseList)
+	case *parse.ActionNode:
+		if len(n.Pipe.Decl) > 0 { // assignment: nothing is printed
+			return
+		}
+		if id, ok := n.Pipe.Cmds[len(n.Pipe.Cmds)-1].Args[0].(*parse.IdentifierNode); ok && id.Ident == "indent" {
+			return
+		}
+		n.Pipe.Cmds = append(n.Pipe.Cmds, &parse.CommandNode{
+			NodeType: parse.NodeCommand,
+			Pos:      n.Pos,
+			Args:     []parse.Node{parse.NewIdentifier(escapeFunc).SetPos(n.Pos)},
+		})
+	}
+}
+
+// yamlValues keeps the model out of the YAML text. While a template runs, every
+// printed string is replaced by an inert placeholder; once the generated text has
+// been parsed, placeholders are swapped back in the YAML tree. Values are thus
+// always data: they cannot add documents, keys or comments, and the encoder takes
+// care of quoting them.
+type yamlValues struct {
+	values []string
+}
+
+var (
+	valuePrefix  = "YAMLVALUE" + nonce + "_"
+	valuePattern = regexp.MustCompile(valuePrefix + `\d+_`)
+)
+
+// lineBreak matches every line break known by YAML.
+var lineBreak = regexp.MustCompile("\r\n|[\r\n\u0085\u2028\u2029]")
+
+func (y *yamlValues) stash(s string) string {
+	y.values = append(y.values, s)
+	return fmt.Sprintf("%s%d_", valuePrefix, len(y.values)-1)
+}
+
+// print is the escapeFunc. Numbers and booleans are printed as is, collections
+// as YAML flow collections.
+func (y *yamlValues) print(v any) string {
+	rv := reflect.ValueOf(v)
+	switch {
+	case !rv.IsValid():
+		return "<no value>"
+	case rv.Kind() == reflect.Bool, rv.CanInt(), rv.CanUint(), rv.CanFloat():
+		return fmt.Sprint(v)
+	case rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array:
+		items := make([]string, rv.Len())
+		for i := range items {
+			items[i] = y.print(rv.Index(i).Interface())
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	case rv.Kind() == reflect.Map:
+		keys := rv.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j]) })
+		items := make([]string, len(keys))
+		for i, k := range keys {
+			items[i] = y.print(k.Interface()) + ": " + y.print(rv.MapIndex(k).Interface())
+		}
+		return "{" + strings.Join(items, ", ") + "}"
+	default:
+		return y.stash(fmt.Sprint(v))
+	}
+}
+
+func (y *yamlValues) expand(s string, clean func(string) string) string {
+	return valuePattern.ReplaceAllStringFunc(s, func(m string) string {
+		i, _ := strconv.Atoi(m[len(valuePrefix) : len(m)-1])
+		return clean(y.values[i])
+	})
+}
+
+// controlChars are replaced in comments (and so in `#!` file names): they could
+// start a new line or drive a terminal.
+var controlChars = regexp.MustCompile(`[\p{Cc}\x{2028}\x{2029}]`)
+
+func oneLine(s string) string { return controlChars.ReplaceAllString(s, " ") }
+
+func (y *yamlValues) resolve(n *yaml.Node) {
+	n.HeadComment = y.expand(n.HeadComment, oneLine)
+	n.LineComment = y.expand(n.LineComment, oneLine)
+	n.FootComment = y.expand(n.FootComment, oneLine)
+	if n.Kind == yaml.ScalarNode {
+		if v := y.expand(n.Value, func(s string) string { return s }); v != n.Value {
+			n.Value = v
+			if n.Style == 0 {
+				// as for any plain scalar, the encoder decides how to write it...
+				n.Tag = ""
+				if lineBreak.MatchString(v) {
+					// ...but not as a literal block, whose indentation it can get wrong
+					n.Style = yaml.DoubleQuotedStyle
+				}
+			}
+		}
+	}
+	for _, c := range n.Content {
+		y.resolve(c)
+	}
 }
 
 func fileComment(node *yaml.Node) string {
@@ -292,7 +428,7 @@ var helpers = map[string]any{
 	"indent": func(s string, indent int) string {
 		indentation := strings.Repeat(" ", indent)
 		lines := strings.Builder{}
-		sc := bufio.NewScanner(strings.NewReader(s))
+		sc := bufio.NewScanner(strings.NewReader(lineBreak.ReplaceAllString(s, "\n")))
 		for sc.Scan() {
 			lines.WriteString(indentation)
 			lines.WriteString(sc.Text())
