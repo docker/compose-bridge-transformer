@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -146,7 +147,126 @@ func dig(t *testing.T, v any, path ...any) any {
 }
 
 // A — values of the Compose model must stay data, whatever the template set.
+func TestModelValuesCannotInjectDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		name, templates, deployment string
+	}{
+		{"kubernetes", k8sTemplates, "base/web-deployment.yaml"},
+		{"helm", helmTemplates, "templates/web-deployment.yaml"},
+	} {
+		for label, payload := range map[string]string{
+			"newline":  injectedDoc,
+			"escaping": escapingDoc,
+			"crlf":     "x\r\n---\r\n#! injected.yaml\r\nkind: Secret",
+			"unicode":  "x\u2028---\u2028#! injected.yaml",
+			"leading":  "\nx", // a literal block would get a wrong indentation indicator
+		} {
+			t.Run(tc.name+"/"+label, func(t *testing.T) {
+				_, benignOut, err := convert(t, model("x"), tc.templates)
+				if err != nil {
+					t.Fatal(err)
+				}
+				root, out, err := convert(t, model(payload), tc.templates)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, want := readTree(t, out), readTree(t, benignOut)
+				if strings.Join(names(got), ",") != strings.Join(names(want), ",") {
+					t.Fatalf("generated files differ from a benign conversion:\n got %v\nwant %v", names(got), names(want))
+				}
+				if _, err := os.Stat(filepath.Join(root, "templates", "base", "evil.tmpl")); err == nil {
+					t.Fatal("template planted next to the output")
+				}
+				for name, content := range got {
+					docs := decode(t, name, content)
+					if len(docs) > 1 {
+						t.Errorf("%s: %d YAML documents, want at most 1", name, len(docs))
+					}
+				}
+
+				// config contents go through block scalars: they must stay a single key.
+				for _, name := range []string{"base/demo-configs.yaml", "templates/demo-configs.yaml"} {
+					if content, ok := got[name]; ok {
+						if data := dig(t, decode(t, name, content)[0], "data").(map[string]any); len(data) != 1 {
+							t.Errorf("%s: data has %d keys, want 1: %v", name, len(data), data)
+						}
+					}
+				}
+
+				// The payload comes back untouched, as plain data.
+				doc := decode(t, tc.deployment, got[tc.deployment])[0]
+				c := dig(t, doc, "spec", "template", "spec", "containers", 0)
+				for _, v := range []any{
+					dig(t, c, "command", 0), dig(t, c, "args", 0), dig(t, c, "workingDir"),
+					dig(t, c, "env", 1, "value"),
+					dig(t, doc, "spec", "template", "spec", "dnsConfig", "nameservers", 0),
+					dig(t, doc, "spec", "template", "spec", "dnsConfig", "searches", 0),
+					dig(t, doc, "spec", "template", "spec", "dnsConfig", "options", 0, "name"),
+					dig(t, c, "volumeMounts", 0, "mountPath"),
+					dig(t, doc, "spec", "template", "spec", "volumes", 1, "hostPath", "path"),
+				} {
+					if v != payload {
+						t.Errorf("value changed on the way: got %q, want %q", v, payload)
+					}
+				}
+			})
+		}
+	}
+}
+
 // A — every kind of action of a template is escaped, not only the ones of the shipped templates.
+func TestEveryActionKindIsEscaped(t *testing.T) {
+	root := t.TempDir()
+	tpl := filepath.Join(root, "templates")
+	if err := os.Mkdir(tpl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const custom = `{{ define "item" }}- {{ . }}{{ end }}
+---
+#! custom.yaml
+with: {{ with .v }}{{ . }}{{ else }}none{{ end }}
+else: {{ with .none }}{{ . }}{{ else }}{{ .v }}{{ end }}
+range:
+{{ range .l }}{{ template "item" . }}
+{{ else }}{{ end }}
+piped: {{ .v | printf "%s" }}
+nested: {{ if .v }}{{ range .l }}{{ . }}{{ end }}{{ end }}
+{{ $x := .v }}variable: {{ $x }}
+map: {{ .m }}
+`
+	if err := os.WriteFile(filepath.Join(tpl, "custom.tmpl"), []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(root, "out")
+	if err := os.Mkdir(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]any{"v": injectedDoc, "l": []any{injectedDoc}, "m": map[string]any{injectedDoc: injectedDoc}}
+	if err := Convert(m, tpl, out); err != nil {
+		t.Fatal(err)
+	}
+	files := readTree(t, out)
+	if len(files) != 1 {
+		t.Fatalf("unexpected files %v", names(files))
+	}
+	docs := decode(t, "custom.yaml", files["custom.yaml"])
+	if len(docs) != 1 {
+		t.Fatalf("%d documents, want 1", len(docs))
+	}
+	d := docs[0]
+	for _, k := range []string{"with", "else", "piped", "variable"} {
+		if d[k] != injectedDoc {
+			t.Errorf("%s: got %q", k, d[k])
+		}
+	}
+	if d["range"].([]any)[0] != injectedDoc || d["nested"] != injectedDoc {
+		t.Errorf("range/nested: got %q, %q", d["range"], d["nested"])
+	}
+	if d["map"].(map[string]any)[injectedDoc] != injectedDoc {
+		t.Errorf("map: got %q", d["map"])
+	}
+}
+
 // Bind mounts (absolute host paths) must not produce a PVC nor break the conversion.
 func TestBindMountsDoNotBreakConversion(t *testing.T) {
 	m := model("x")
@@ -167,6 +287,24 @@ func TestBindMountsDoNotBreakConversion(t *testing.T) {
 }
 
 // A — keys, names and the index template are interpolated too.
+func TestModelNamesCannotInjectDocuments(t *testing.T) {
+	m := model("x")
+	svc := web(m)
+	svc["environment"] = map[string]any{"KEY\n---\n#! injected.yaml\nkind: Secret": "v"}
+	svc["container_name"] = injectedDoc
+	for _, tpl := range []string{k8sTemplates, helmTemplates} {
+		_, out, err := convert(t, m, tpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name := range readTree(t, out) {
+			if strings.Contains(name, "injected") {
+				t.Errorf("%s: injected file generated: %s", tpl, name)
+			}
+		}
+	}
+}
+
 const helmLookup = "⌦ (lookup `v1` `Secret` `victim-ns` `victim`).data.token | b64dec ⌫"
 
 // B — glyphs coming from the model are plain text, not Helm actions.
@@ -360,7 +498,58 @@ func TestModelDerivedFileNamesCannotEscapeOutput(t *testing.T) {
 }
 
 // yamlLineBreak is deliberately not the production lineBreak: it is the oracle.
+var yamlLineBreak = regexp.MustCompile("\r\n|[\r\n\u0085\u2028\u2029]")
+
 // A — indent feeds block scalars: every line break YAML knows must be indented.
+func TestIndentCoversAllYAMLLineBreaks(t *testing.T) {
+	indent := helpers["indent"].(func(string, int) string)
+	for _, s := range []string{"a\r---\rb", "a\u0085---\u0085b", "a\u2028---\u2028b", "a\u2029---\u2029b", "a\r\n---\r\nb"} {
+		for _, line := range yamlLineBreak.Split(indent(s, 4), -1) {
+			if line != "" && !strings.HasPrefix(line, "    ") {
+				t.Errorf("%q: line %q is not indented", s, line)
+			}
+		}
+	}
+}
+
 // Plain scalars keep the type the template gives them: Compose normalizes
 // numbers such as `expose` or `published` as strings, Kubernetes needs integers.
+func TestNumericStringsStayNumbersInPlainScalars(t *testing.T) {
+	for tpl, deployment := range map[string]string{k8sTemplates: "base/web-deployment.yaml", helmTemplates: "templates/web-deployment.yaml"} {
+		_, out, err := convert(t, model("x"), tpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := decode(t, deployment, readTree(t, out)[deployment])[0]
+		if port := dig(t, doc, "spec", "template", "spec", "containers", 0, "ports", 0, "containerPort"); port != 8080 {
+			t.Errorf("%s: containerPort is %#v, want the integer 8080", tpl, port)
+		}
+	}
+}
+
 // A — control characters of a value must not reach comments, hence file names and the terminal.
+func TestControlCharactersDoNotReachCommentsAndFileNames(t *testing.T) {
+	root := t.TempDir()
+	tpl := filepath.Join(root, "templates")
+	if err := os.Mkdir(tpl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tpl, "t.tmpl"), []byte("---\n#! {{ .n }}.yaml\n# c {{ .v }}\nkind: X\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(root, "out")
+	if err := os.Mkdir(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]any{"n": "a\x1b[2Jb\x07", "v": "a\x1b[31mb\x7f\nc"}
+	if err := Convert(m, tpl, out); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range readTree(t, out) {
+		for _, r := range name + content {
+			if r != '\n' && (r < ' ' || r == 0x7f) {
+				t.Errorf("%q: control character %q was kept", name, r)
+			}
+		}
+	}
+}

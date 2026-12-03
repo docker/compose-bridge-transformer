@@ -56,7 +56,7 @@ spec:
           env:
 {{ range $key, $value := $service.environment }}
             - name: {{ $key }}
-              value: {{ printf "%q" $value }}{{ end }}
+              value: "{{ $value }}"{{ end }}
 {{ range $key, $value := $service.models }}
 {{- if or (isString $value) (not $value) }}
             - name: {{ if isString $value }}{{ $value | uppercase }}{{ else }}{{ $key | uppercase }}{{ end }}_URL
