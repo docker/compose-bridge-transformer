@@ -98,13 +98,13 @@ func isDirEmpty(path string) (bool, error) {
 func applyTemplate(model any, file string, output string) error {
 	tmpl, err := template.New(filepath.Base(file)).Funcs(helpers).ParseFiles(file)
 	if err != nil {
-		ExitError("cannot parse template "+file, err)
+		return fmt.Errorf("cannot parse template %s: %w", file, err)
 	}
 
 	buff := bytes.Buffer{}
 	err = tmpl.Execute(&buff, model)
 	if err != nil {
-		ExitError("cannot execute template "+file, err)
+		return fmt.Errorf("cannot execute template %s: %w", file, err)
 	}
 
 	decoder := yaml.NewDecoder(&buff)
@@ -115,28 +115,52 @@ func applyTemplate(model any, file string, output string) error {
 			break
 		}
 		if err != nil {
-			ExitError("failed to parse generated yaml "+file, err)
+			return fmt.Errorf("failed to parse generated yaml %s: %w", file, err)
 		}
 
 		out := bytes.Buffer{}
 		encoder := yaml.NewEncoder(&out)
 		err = encoder.Encode(&doc)
 		if err != nil {
-			ExitError("failed to parse generated yaml "+file, err)
+			return fmt.Errorf("failed to encode generated yaml %s: %w", file, err)
 		}
 		cleanOut := strings.ReplaceAll(out.String(), "⌦", "{{")
 		cleanOut = strings.ReplaceAll(cleanOut, "⌫", "}}")
 
 		fileOut := fileComment(&doc)
 		if fileOut != "" {
-			f := filepath.Join(output, fileOut)
-			os.WriteFile(f, []byte(cleanOut), 0o700)
+			if err := writeGenerated(output, fileOut, cleanOut); err != nil {
+				return err
+			}
 			fmt.Printf("Kubernetes resource \033[32;1m%s\033[0;m created\n", fileOut)
 		} else {
 			fmt.Println(cleanOut)
 		}
 	}
 	return nil
+}
+
+// writeGenerated writes a generated file. name comes from a `#!` comment, so it
+// must be a plain relative path under dir. os.Root enforces it at the syscall
+// level: `..` and symlinks (existing in dir) cannot lead outside of dir.
+func writeGenerated(dir, name, content string) error {
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("refusing to write %q: generated files must be relative paths under the output directory", name)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o700)
+	if err != nil {
+		return fmt.Errorf("cannot write generated file %q: %w", name, err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		return fmt.Errorf("cannot write generated file %q: %w", name, err)
+	}
+	return f.Close()
 }
 
 func fileComment(node *yaml.Node) string {
