@@ -1,6 +1,6 @@
 FROM --platform=${BUILDPLATFORM} tonistiigi/xx:1.9.0 AS xx
 
-FROM --platform=${BUILDPLATFORM} golang:1.24.5 AS builder
+FROM --platform=${BUILDPLATFORM} golang:1.26.11 AS builder
 COPY --from=xx / /
 RUN xx-verify --setup
 WORKDIR $GOPATH/src/github.com/docker/compose-bridge-transformer
